@@ -1,0 +1,46 @@
+{
+  "id": "./",
+  "name": "OpenUU Web",
+  "short_name": "OpenUU Web",
+  "description": "Zero-install Web client for OpenUU — P2P WebRTC remote desktop & independent application windows",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
+  "orientation": "any",
+  "theme_color": "#09090b",
+  "background_color": "#09090b",
+  "categories": ["productivity", "utilities"],
+  "icons": [
+    {
+      "src": "../assets/logo-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "../assets/app-icon.webp",
+      "sizes": "512x512",
+      "type": "image/webp",
+      "purpose": "any"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Connect by Device Code",
+      "short_name": "Device Code",
+      "url": "./?mode=code"
+    },
+    {
+      "name": "Connect by openuu:// Ticket",
+      "short_name": "Ticket",
+      "url": "./?mode=ticket"
+    }
+  ],
+  "protocol_handlers": [
+    {
+      "protocol": "web+openuu",
+      "url": "./?ticket=%s"
+    }
+  ]
+}

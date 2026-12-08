@@ -1,0 +1,715 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OpenUU Window</title>
+  <link id="dyn-favicon" rel="icon" type="image/png" href="/favicon.png" />
+  <link rel="stylesheet" href="./styles.css?v=0.9.1" />
+</head>
+<body class="popup-mode">
+  <header class="popup-bar">
+    <div class="popup-title-wrap">
+      <img id="win-icon" src="../assets/logo-192.png" alt="" />
+      <span id="win-title" class="popup-title-text">OpenUU Window</span>
+      <span id="popup-link-pill" class="link-pill p2p">
+        <span class="link-dot"></span>
+        <span id="popup-link-text">P2P</span>
+      </span>
+    </div>
+    <div class="shortcut-group">
+      <button type="button" class="keycap" data-shortcut="cmd_w" title="Send Cmd/Ctrl+W to remote app">⌘W</button>
+      <button type="button" class="keycap" data-shortcut="cmd_c" title="Copy">⌘C</button>
+      <button type="button" class="keycap" data-shortcut="cmd_v" title="Paste">⌘V</button>
+      <button type="button" class="keycap" data-shortcut="esc" title="Escape">Esc</button>
+      <span class="tb-sep" aria-hidden="true"></span>
+      <button type="button" id="btn-dock-back" class="icon-btn" title="Dock back to main tab / 收回标签页" aria-label="Dock back to main tab / 收回标签页">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 4.5H6.5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V14"/><path d="M19.5 4.5L12 12"/><path d="M12 7v5h5"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main id="popup-stage" class="popup-stage">
+    <canvas id="popup-canvas" class="remote-canvas" tabindex="0"></canvas>
+    <div id="popup-sublayer" class="subwindow-layer"></div>
+    <div id="popup-drop" class="drop-overlay" hidden>松手将文件直接传到远端窗口</div>
+  </main>
+
+  <textarea id="popup-ime" class="ime-proxy" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+
+  <script type="module">
+    import { buildModifierMask, mapKeyCode, isModifierOnlyCode } from "./keymap.js?v=0.9.1";
+
+    const FULL_DESKTOP_WINDOW_ID = 0x7fffff00;
+    const params = new URLSearchParams(window.location.search);
+    const windowId = Number(params.get("win") || "0");
+    const isFullDesktop = windowId === FULL_DESKTOP_WINDOW_ID;
+    const remoteOs = params.get("os") || "macos";
+    const origin = window.location.origin;
+
+    // Walk up the opener chain once on startup so child pop-outs spawned by another pop-out
+    // always talk directly to the main master workbench even if the parent pop-out later closes.
+    function resolveMasterWindow() {
+      let cur = window.opener;
+      for (let depth = 0; depth < 8 && cur && !cur.closed; depth++) {
+        try {
+          if (cur.__openuuMaster) return cur;
+          if (cur.opener && cur.opener !== cur) {
+            cur = cur.opener;
+            continue;
+          }
+        } catch {}
+        break;
+      }
+      return window.opener;
+    }
+    const masterWin = resolveMasterWindow();
+
+    // Allow the master tab to spawn child pop-out windows using THIS popup's fresh 5s user activation
+    // when the user clicks something inside this popup (e.g. clicking QQ Mail inside popped-out QQ).
+    window.__openuuOpenChildPopup = (url, winName, features) => {
+      try {
+        return window.open(url, winName, features);
+      } catch {
+        return null;
+      }
+    };
+
+    const canvas = document.getElementById("popup-canvas");
+    // Avoid `desynchronized: true` on macOS/Chromium pop-out windows where low-latency
+    // single-buffered IOSurface presentation can stall on transferred/direct video frames.
+    const ctx = canvas.getContext("2d", { alpha: false });
+    const stage = document.getElementById("popup-stage");
+    const sublayer = document.getElementById("popup-sublayer");
+    const dropOverlay = document.getElementById("popup-drop");
+    const imeInput = document.getElementById("popup-ime");
+    const titleEl = document.getElementById("win-title");
+    const iconEl = document.getElementById("win-icon");
+    const favLink = document.getElementById("dyn-favicon");
+    const linkPill = document.getElementById("popup-link-pill");
+    const linkText = document.getElementById("popup-link-text");
+
+    let logicalWidth = 1280;
+    let logicalHeight = 800;
+    let isDragging = false;
+    let dragButton = 0;
+    let isComposing = false;
+    let subCanvases = new Map();
+    let resizeTimer = null;
+    let lastResizeSentAt = 0;
+    let lastObservedWidth = 0;
+    let lastObservedHeight = 0;
+    let didInitialFitSize = false;
+    let suppressResizeSyncUntil = 0;
+    let rawIconB64 = "";
+    let badgeText = "";
+    let pendingMainFrame = null;
+    let pendingSubFrames = new Map();
+    let rafHandle = 0;
+    let lastPaintAt = 0;
+    let clickWatchTimer = null;
+    let lastAutoRecoverAt = 0;
+
+    function closeFrameIfClosable(src) {
+      if (src && typeof src.close === "function") {
+        try {
+          src.close();
+        } catch {}
+      }
+    }
+
+    function clearPendingFrames() {
+      if (rafHandle) {
+        cancelAnimationFrame(rafHandle);
+        rafHandle = 0;
+      }
+      if (pendingMainFrame) {
+        closeFrameIfClosable(pendingMainFrame);
+        pendingMainFrame = null;
+      }
+      for (const [, f] of pendingSubFrames.entries()) {
+        closeFrameIfClosable(f);
+      }
+      pendingSubFrames.clear();
+    }
+
+    function paintSourceNow(targetWindowId, frameSource) {
+      if (!frameSource) return false;
+      const fw = frameSource.displayWidth || frameSource.codedWidth || frameSource.width || 0;
+      const fh = frameSource.displayHeight || frameSource.codedHeight || frameSource.height || 0;
+      if (fw <= 0 || fh <= 0) return false;
+      if (targetWindowId === windowId) {
+        if (canvas.width !== fw || canvas.height !== fh) {
+          canvas.width = fw;
+          canvas.height = fh;
+        }
+        ctx.drawImage(frameSource, 0, 0);
+        lastPaintAt = performance.now();
+        return true;
+      }
+      const sub = subCanvases.get(targetWindowId);
+      if (sub) {
+        if (sub.canvas.width !== fw || sub.canvas.height !== fh) {
+          sub.canvas.width = fw;
+          sub.canvas.height = fh;
+        }
+        sub.ctx.drawImage(frameSource, 0, 0);
+        return true;
+      }
+      return false;
+    }
+
+    function flushPendingFrames() {
+      rafHandle = 0;
+      if (pendingMainFrame) {
+        const src = pendingMainFrame;
+        pendingMainFrame = null;
+        try {
+          paintSourceNow(windowId, src);
+        } finally {
+          closeFrameIfClosable(src);
+        }
+      }
+      if (pendingSubFrames.size > 0) {
+        for (const [subId, src] of Array.from(pendingSubFrames.entries())) {
+          pendingSubFrames.delete(subId);
+          try {
+            paintSourceNow(subId, src);
+          } finally {
+            closeFrameIfClosable(src);
+          }
+        }
+      }
+    }
+
+    function scheduleRender() {
+      if (!rafHandle) {
+        rafHandle = window.requestAnimationFrame(flushPendingFrames);
+      }
+    }
+
+    function triggerKeyframeRecoveryIfStale(minIdleMs = 1200) {
+      const now = performance.now();
+      if (now - lastAutoRecoverAt < 1400) return;
+      if (lastPaintAt === 0 || now - lastPaintAt >= minIdleMs) {
+        lastAutoRecoverAt = now;
+        postToMaster({ type: "popup_need_keyframe" });
+      }
+    }
+
+    function fitPopupToRemoteSize(targetLogicalW, targetLogicalH) {
+      if (didInitialFitSize || targetLogicalW <= 0 || targetLogicalH <= 0) return;
+      didInitialFitSize = true;
+      const stageW = stage.clientWidth || window.innerWidth;
+      const stageH = stage.clientHeight || Math.max(100, window.innerHeight - 31);
+      const chromeW = Math.max(0, window.outerWidth - stageW);
+      const chromeH = Math.max(30, window.outerHeight - stageH);
+      const availW = window.screen?.availWidth || 1920;
+      const availH = window.screen?.availHeight || 1080;
+      const maxStageW = Math.max(200, availW - chromeW - 16);
+      const maxStageH = Math.max(160, availH - chromeH - 16);
+
+      let desiredW = Math.round(targetLogicalW);
+      let desiredH = Math.round(targetLogicalH);
+      if (desiredW > maxStageW || desiredH > maxStageH) {
+        const scale = Math.min(maxStageW / desiredW, maxStageH / desiredH);
+        desiredW = Math.max(200, Math.round(desiredW * scale));
+        desiredH = Math.max(160, Math.round(desiredH * scale));
+      }
+
+      if (Math.abs(stageW - desiredW) <= 4 && Math.abs(stageH - desiredH) <= 4) {
+        return;
+      }
+      suppressResizeSyncUntil = performance.now() + 500;
+      lastObservedWidth = desiredW;
+      lastObservedHeight = desiredH;
+      try {
+        window.resizeTo(desiredW + chromeW, desiredH + chromeH);
+      } catch {}
+    }
+
+    function getContainedRect(targetCanvas) {
+      const rect = targetCanvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) {
+        return { left: rect.left, top: rect.top, width: 0, height: 0, offsetX: 0, offsetY: 0 };
+      }
+      const cw = targetCanvas.width;
+      const ch = targetCanvas.height;
+      if (!cw || !ch) {
+        return { left: rect.left, top: rect.top, width: rect.width, height: rect.height, offsetX: 0, offsetY: 0 };
+      }
+      const scale = Math.min(rect.width / cw, rect.height / ch);
+      const drawW = cw * scale;
+      const drawH = ch * scale;
+      const offsetX = (rect.width - drawW) / 2;
+      const offsetY = (rect.height - drawH) / 2;
+      return {
+        left: rect.left + offsetX,
+        top: rect.top + offsetY,
+        width: drawW,
+        height: drawH,
+        offsetX,
+        offsetY,
+      };
+    }
+
+    // Preferred zero-copy same-origin VSync presenter: accepts a cloned VideoFrame (owned by popup)
+    // and paints + closes it strictly inside THIS visible popup window's own requestAnimationFrame!
+    // This guarantees Chromium's compositor always commits updated IOSurfaces even when the master
+    // tab is occluded/backgrounded, without ever needing a window resize to trigger repaint.
+    window.__openuuSubmitFrame = (targetWindowId, ownedFrame) => {
+      if (!ownedFrame) return false;
+      if (document.visibilityState === "hidden") {
+        closeFrameIfClosable(ownedFrame);
+        return true;
+      }
+      if (targetWindowId === windowId) {
+        if (pendingMainFrame) closeFrameIfClosable(pendingMainFrame);
+        pendingMainFrame = ownedFrame;
+        scheduleRender();
+        return true;
+      }
+      if (subCanvases.has(targetWindowId)) {
+        const prev = pendingSubFrames.get(targetWindowId);
+        if (prev) closeFrameIfClosable(prev);
+        pendingSubFrames.set(targetWindowId, ownedFrame);
+        scheduleRender();
+        return true;
+      }
+      closeFrameIfClosable(ownedFrame);
+      return false;
+    };
+
+    // Synchronous direct draw (used for instant 0ms canvas snapshots and fallback when clone() unavailable)
+    window.__openuuDrawFrame = (targetWindowId, frameSource) => {
+      return paintSourceNow(targetWindowId, frameSource);
+    };
+
+    function postToMaster(msg, transfer = []) {
+      const target = masterWin && !masterWin.closed ? masterWin : window.opener;
+      if (target && !target.closed) {
+        target.postMessage({ ...msg, windowId }, origin, transfer);
+      }
+    }
+
+    function updateFaviconWithBadge() {
+      const c = document.createElement("canvas");
+      c.width = 64;
+      c.height = 64;
+      const g = c.getContext("2d");
+      const drawBadge = () => {
+        if (badgeText) {
+          g.fillStyle = "#ef4444";
+          g.beginPath();
+          g.arc(50, 14, 13, 0, Math.PI * 2);
+          g.fill();
+          g.fillStyle = "#ffffff";
+          g.font = "bold 16px -apple-system, sans-serif";
+          g.textAlign = "center";
+          g.textBaseline = "middle";
+          g.fillText(badgeText.slice(0, 2), 50, 15);
+        }
+        favLink.href = c.toDataURL("image/png");
+      };
+      if (rawIconB64) {
+        const img = new Image();
+        img.onload = () => {
+          g.drawImage(img, 0, 0, 64, 64);
+          drawBadge();
+        };
+        img.src = `data:image/png;base64,${rawIconB64}`;
+      } else {
+        g.fillStyle = "#27272a";
+        g.fillRect(0, 0, 64, 64);
+        drawBadge();
+      }
+    }
+
+    function canvasCoords(ev, targetCanvas = canvas, w = logicalWidth, h = logicalHeight) {
+      const box = getContainedRect(targetCanvas);
+      if (box.width <= 0 || box.height <= 0) return { x: 0, y: 0 };
+      const rx = Math.max(0, Math.min(1, (ev.clientX - box.left) / box.width));
+      const ry = Math.max(0, Math.min(1, (ev.clientY - box.top) / box.height));
+      return { x: rx * w, y: ry * h };
+    }
+
+    function bindSurfaceInput(el, getWinId, getSize) {
+      el.addEventListener("contextmenu", (e) => e.preventDefault());
+      el.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        el.setPointerCapture?.(e.pointerId);
+        imeInput.focus({ preventScroll: true });
+        const { w, h } = getSize();
+        const pt = canvasCoords(e, el, w, h);
+        const btn = e.button === 2 ? 1 : e.button === 1 ? 2 : 0;
+        isDragging = true;
+        dragButton = btn;
+        postToMaster({
+          type: "popup_control",
+          cmd: {
+            type: "mouse",
+            window_id: getWinId(),
+            x: pt.x,
+            y: pt.y,
+            event_type: 1, // DOWN
+            button: btn,
+            click_count: e.detail || 1,
+            modifiers: buildModifierMask(e, remoteOs),
+          },
+        });
+        // Self-healing watchdog: if a user click produces no newly painted frame within 550ms,
+        // nudge the master tab to request a fresh keyframe / recover any stalled decoder.
+        const paintBeforeClick = lastPaintAt;
+        if (clickWatchTimer) clearTimeout(clickWatchTimer);
+        clickWatchTimer = setTimeout(() => {
+          clickWatchTimer = null;
+          if (lastPaintAt === paintBeforeClick && document.visibilityState === "visible") {
+            triggerKeyframeRecoveryIfStale(500);
+          }
+        }, 550);
+      });
+
+      el.addEventListener("pointermove", (e) => {
+        const { w, h } = getSize();
+        const pt = canvasCoords(e, el, w, h);
+        postToMaster({
+          type: "popup_control",
+          cmd: {
+            type: "mouse",
+            window_id: getWinId(),
+            x: pt.x,
+            y: pt.y,
+            event_type: isDragging ? 3 : 0, // DRAG : MOVE
+            button: isDragging ? dragButton : 0,
+            click_count: 0,
+            modifiers: buildModifierMask(e, remoteOs),
+          },
+        });
+      });
+
+      const endDrag = (e) => {
+        if (!isDragging) return;
+        isDragging = false;
+        const { w, h } = getSize();
+        const pt = canvasCoords(e, el, w, h);
+        const btn = e.button === 2 ? 1 : e.button === 1 ? 2 : dragButton;
+        postToMaster({
+          type: "popup_control",
+          cmd: {
+            type: "mouse",
+            window_id: getWinId(),
+            x: pt.x,
+            y: pt.y,
+            event_type: 2, // UP
+            button: btn,
+            click_count: 1,
+            modifiers: buildModifierMask(e, remoteOs),
+          },
+        });
+      };
+      el.addEventListener("pointerup", endDrag);
+      el.addEventListener("pointercancel", endDrag);
+
+      el.addEventListener(
+        "wheel",
+        (e) => {
+          e.preventDefault();
+          const { w, h } = getSize();
+          const pt = canvasCoords(e, el, w, h);
+          postToMaster({
+            type: "popup_control",
+            cmd: {
+              type: "scroll",
+              window_id: getWinId(),
+              x: pt.x,
+              y: pt.y,
+              delta_x: -e.deltaX,
+              delta_y: -e.deltaY,
+              is_continuous: e.deltaMode === 0,
+              modifiers: buildModifierMask(e, remoteOs),
+            },
+          });
+        },
+        { passive: false }
+      );
+    }
+
+    bindSurfaceInput(
+      canvas,
+      () => windowId,
+      () => ({ w: logicalWidth, h: logicalHeight })
+    );
+
+    // Keyboard + IME support
+    imeInput.addEventListener("compositionstart", () => {
+      isComposing = true;
+    });
+    imeInput.addEventListener("compositionend", (e) => {
+      isComposing = false;
+      const text = e.data || imeInput.value;
+      imeInput.value = "";
+      if (text) {
+        postToMaster({
+          type: "popup_control",
+          cmd: { type: "text_commit", window_id: windowId, text },
+        });
+      }
+    });
+    imeInput.addEventListener("input", () => {
+      if (isComposing) return;
+      const val = imeInput.value;
+      imeInput.value = "";
+      // Non-ASCII direct input (e.g. voice / emoji picker)
+      if (val && /[^\x00-\x7f]/.test(val)) {
+        postToMaster({
+          type: "popup_control",
+          cmd: { type: "text_commit", window_id: windowId, text: val },
+        });
+      }
+    });
+
+    window.addEventListener("keydown", (e) => {
+      if (isComposing || e.isComposing || e.keyCode === 229) return;
+      const kc = mapKeyCode(e);
+      if (kc === null) return;
+      const mods = buildModifierMask(e, remoteOs);
+      // Let browser paste fire for clipboard sync if needed, otherwise forward key
+      if (!isModifierOnlyCode(e.code)) {
+        e.preventDefault();
+      }
+      postToMaster({
+        type: "popup_control",
+        cmd: {
+          type: "key",
+          window_id: windowId,
+          key_code: kc,
+          is_down: true,
+          is_repeat: e.repeat,
+          modifiers: mods,
+        },
+      });
+    });
+
+    window.addEventListener("keyup", (e) => {
+      if (isComposing || e.isComposing || e.keyCode === 229) return;
+      const kc = mapKeyCode(e);
+      if (kc === null) return;
+      postToMaster({
+        type: "popup_control",
+        cmd: {
+          type: "key",
+          window_id: windowId,
+          key_code: kc,
+          is_down: false,
+          is_repeat: false,
+          modifiers: buildModifierMask(e, remoteOs),
+        },
+      });
+    });
+
+    // Quick shortcut buttons (for Cmd+W / Cmd+C / Cmd+V / Esc without triggering browser close)
+    document.querySelectorAll("[data-shortcut]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        postToMaster({ type: "popup_shortcut", shortcut: btn.dataset.shortcut });
+        imeInput.focus({ preventScroll: true });
+      });
+    });
+
+    document.getElementById("btn-dock-back").addEventListener("click", () => {
+      postToMaster({ type: "popup_dock_back" });
+      window.close();
+    });
+
+    // Live + debounced resize sync -> Host ResizeWindowRequest (app windows only; never resize Full Desktop)
+    function sendResizeToHost(width, height) {
+      if (isFullDesktop || width < 120 || height < 80) return;
+      logicalWidth = width;
+      logicalHeight = height;
+      lastResizeSentAt = performance.now();
+      postToMaster({
+        type: "popup_control",
+        cmd: {
+          type: "resize_window",
+          window_id: windowId,
+          width,
+          height,
+        },
+      });
+    }
+
+    const ro = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (!rect || rect.width < 120 || rect.height < 80) return;
+      const w = Math.round(rect.width);
+      const h = Math.round(rect.height);
+      if (performance.now() < suppressResizeSyncUntil) {
+        // Ignore resize events triggered by our own initial fitPopupToRemoteSize()
+        lastObservedWidth = w;
+        lastObservedHeight = h;
+        return;
+      }
+      if (lastObservedWidth === 0 && lastObservedHeight === 0) {
+        // Skip the initial mount measurement so popping out doesn't unexpectedly resize a larger remote window
+        lastObservedWidth = w;
+        lastObservedHeight = h;
+        return;
+      }
+      if (Math.abs(w - lastObservedWidth) < 3 && Math.abs(h - lastObservedHeight) < 3) return;
+      lastObservedWidth = w;
+      lastObservedHeight = h;
+      if (isFullDesktop) return;
+
+      const now = performance.now();
+      if (now - lastResizeSentAt >= 120) {
+        sendResizeToHost(w, h);
+      }
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        resizeTimer = null;
+        sendResizeToHost(w, h);
+      }, 180);
+    });
+    ro.observe(stage);
+
+    // Drag & Drop files into independent window
+    stage.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      dropOverlay.hidden = false;
+    });
+    stage.addEventListener("dragleave", (e) => {
+      if (e.target === stage || e.target === dropOverlay) dropOverlay.hidden = true;
+    });
+    stage.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      dropOverlay.hidden = true;
+      const pt = canvasCoords(e);
+      const files = Array.from(e.dataTransfer?.files || []);
+      for (const f of files) {
+        const buf = await f.arrayBuffer();
+        postToMaster(
+          { type: "popup_file_drop", x: pt.x, y: pt.y, filename: f.name, buffer: buf },
+          [buf]
+        );
+      }
+    });
+
+    window.addEventListener("focus", () => {
+      postToMaster({ type: "popup_control", cmd: { type: "focus_window", window_id: windowId } });
+      triggerKeyframeRecoveryIfStale(1200);
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        triggerKeyframeRecoveryIfStale(400);
+      } else {
+        clearPendingFrames();
+      }
+    });
+
+    window.addEventListener("pagehide", () => {
+      clearPendingFrames();
+    });
+
+    window.addEventListener("beforeunload", () => {
+      clearPendingFrames();
+      postToMaster({ type: "popup_closed" });
+    });
+
+    // Receive live VideoFrame bitmaps & metadata from master OpenUU page
+    window.addEventListener("message", (ev) => {
+      if (ev.origin !== origin) return;
+      const msg = ev.data;
+      if (!msg || typeof msg !== "object") return;
+
+      if (msg.type === "frame" && msg.bitmap) {
+        const bmp = msg.bitmap;
+        try {
+          if (msg.targetWindowId === windowId) {
+            paintSourceNow(windowId, bmp);
+            postToMaster({ type: "popup_frame_ack", targetWindowId: windowId });
+          } else {
+            paintSourceNow(msg.targetWindowId, bmp);
+          }
+        } finally {
+          bmp.close();
+        }
+      } else if (msg.type === "meta") {
+        if (msg.title) {
+          titleEl.textContent = msg.title;
+          document.title = `${msg.title} — OpenUU`;
+        }
+        if (msg.logicalWidth > 0) logicalWidth = msg.logicalWidth;
+        if (msg.logicalHeight > 0) logicalHeight = msg.logicalHeight;
+        if (msg.hasExactSize && msg.logicalWidth > 0 && msg.logicalHeight > 0) {
+          fitPopupToRemoteSize(msg.logicalWidth, msg.logicalHeight);
+        }
+        if (msg.iconB64 && msg.iconB64 !== rawIconB64) {
+          rawIconB64 = msg.iconB64;
+          iconEl.src = `data:image/png;base64,${rawIconB64}`;
+          updateFaviconWithBadge();
+        }
+        if (typeof msg.badgeText === "string" && msg.badgeText !== badgeText) {
+          badgeText = msg.badgeText;
+          updateFaviconWithBadge();
+        }
+      } else if (msg.type === "telemetry") {
+        linkPill.className = `link-pill ${msg.p2pActive ? "p2p" : "relay"}`;
+        linkText.textContent = msg.label || (msg.p2pActive ? "P2P" : "Relay");
+      } else if (msg.type === "cursor") {
+        canvas.style.cursor = msg.cssCursor || "default";
+      } else if (msg.type === "subwindows") {
+        const activeIds = new Set();
+        const box = getContainedRect(canvas);
+        const scaleX = logicalWidth > 0 ? box.width / logicalWidth : 1;
+        const scaleY = logicalHeight > 0 ? box.height / logicalHeight : 1;
+
+        for (const sw of msg.windows || []) {
+          activeIds.add(sw.window_id);
+          let entry = subCanvases.get(sw.window_id);
+          if (!entry) {
+            const sc = document.createElement("canvas");
+            sc.className = "subwindow-canvas";
+            sublayer.appendChild(sc);
+            const sctx = sc.getContext("2d");
+            entry = { canvas: sc, ctx: sctx, w: sw.width || 200, h: sw.height || 200 };
+            subCanvases.set(sw.window_id, entry);
+            bindSurfaceInput(
+              sc,
+              () => sw.window_id,
+              () => ({ w: entry.w, h: entry.h })
+            );
+          }
+          entry.w = sw.width || entry.w;
+          entry.h = sw.height || entry.h;
+          const swW = Math.round(entry.w * scaleX);
+          const swH = Math.round(entry.h * scaleY);
+          // Clamp floating menus inside the browser popup viewport bounds
+          const left = Math.max(0, Math.min(stage.clientWidth - swW, Math.round(box.offsetX + sw.rel_x * scaleX)));
+          const top = Math.max(0, Math.min(stage.clientHeight - swH, Math.round(box.offsetY + sw.rel_y * scaleY)));
+          entry.canvas.style.left = `${left}px`;
+          entry.canvas.style.top = `${top}px`;
+          entry.canvas.style.width = `${swW}px`;
+          entry.canvas.style.height = `${swH}px`;
+          entry.canvas.style.zIndex = String(10 + (sw.z_order || 1));
+        }
+        for (const [id, entry] of subCanvases.entries()) {
+          if (!activeIds.has(id)) {
+            entry.canvas.remove();
+            subCanvases.delete(id);
+          }
+        }
+      } else if (msg.type === "bring_to_front") {
+        try {
+          window.focus();
+          canvas.focus({ preventScroll: true });
+        } catch {}
+      } else if (msg.type === "close_window") {
+        window.close();
+      }
+    });
+
+    postToMaster({ type: "popup_ready" });
+    window.addEventListener("load", () => postToMaster({ type: "popup_ready" }), { once: true });
+  </script>
+</body>
+</html>
