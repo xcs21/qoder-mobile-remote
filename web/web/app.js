@@ -1559,7 +1559,9 @@ function resolvePendingSelect(candidateWindowId = 0, topologyList = null) {
         w.kind !== 2 &&
         !pending.knownIds.has(w.window_id) &&
         w.window_id !== FULL_DESKTOP_WINDOW_ID &&
-        (!w.bundle_id || w.bundle_id === pending.bundleId)
+        (!w.bundle_id ||
+          w.bundle_id === pending.bundleId ||
+          findOpenWindowForBundle(pending.bundleId) === w.window_id)
     );
     if (newlyOpened.length > 0) {
       const primary = newlyOpened.find((w) => w.kind === 0) || newlyOpened[0];
