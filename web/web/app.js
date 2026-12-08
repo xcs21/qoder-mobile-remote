@@ -1555,7 +1555,11 @@ function resolvePendingSelect(candidateWindowId = 0, topologyList = null) {
   } else if (Array.isArray(topologyList)) {
     // Pick newly opened normal windows (`kind !== 2`), preferring `kind === 0` primary window first
     const newlyOpened = topologyList.filter(
-      (w) => w.kind !== 2 && !pending.knownIds.has(w.window_id)
+      (w) =>
+        w.kind !== 2 &&
+        !pending.knownIds.has(w.window_id) &&
+        w.window_id !== FULL_DESKTOP_WINDOW_ID &&
+        (!w.bundle_id || w.bundle_id === pending.bundleId)
     );
     if (newlyOpened.length > 0) {
       const primary = newlyOpened.find((w) => w.kind === 0) || newlyOpened[0];
