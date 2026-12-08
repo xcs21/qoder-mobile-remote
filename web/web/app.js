@@ -6,19 +6,19 @@
 // - Always-on-top Document Picture-in-Picture (Chrome/Edge 116+)
 // - Native CJK IME input, cross-OS shortcut translation, clipboard sync, drag-drop file transfer
 
-import { detectLang, setLang, t } from "./i18n.js?v=0.9.1";
-import { buildModifierMask, mapKeyCode, isModifierOnlyCode } from "./keymap.js?v=0.9.1";
+import { detectLang, setLang, t } from "./i18n.js?v=0.9.1-qoder1";
+import { buildModifierMask, mapKeyCode, isModifierOnlyCode } from "./keymap.js?v=0.9.1-qoder1";
 import {
   probeHevcWebCodecsSupport,
   WindowVideoDecoder,
   RemoteAudioPlayer,
-} from "./media.js?v=0.9.1";
+} from "./media.js?v=0.9.1-qoder1";
 import {
   OpenUUHybridClient,
   DEFAULT_COORD_URL,
   DEFAULT_RELAY_URL,
   DEFAULT_RELAY_AUTH_TOKEN,
-} from "./transport.js?v=0.9.1";
+} from "./transport.js?v=0.9.1-qoder1";
 
 // Tag the master workbench window so child pop-outs spawned by other pop-outs can resolve it directly.
 window.__openuuMaster = true;
@@ -84,6 +84,7 @@ const state = {
 const el = {
   connectScreen: document.getElementById("connect-screen"),
   workbench: document.getElementById("workbench"),
+  sidebar: document.getElementById("sidebar"),
   sessionTelemetryBar: document.getElementById("session-telemetry-bar"),
   sessionTopActions: document.getElementById("session-top-actions"),
   hostNameBadge: document.getElementById("host-name-badge"),
@@ -1579,6 +1580,11 @@ function resolvePendingSelect(candidateWindowId = 0, topologyList = null) {
 
 function renderAppsSidebar() {
   el.appList.innerHTML = "";
+  if (state.autoConnect) {
+    el.sidebar.style.display = "none";
+    return;
+  }
+  el.sidebar.style.display = "";
 
   // Full Desktop Entry (always pinned at top)
   const deskRow = document.createElement("div");
@@ -1682,6 +1688,7 @@ function renderAppsSidebar() {
 
 function openRemoteApp(bundleId, windowId = 0, popOut = false) {
   if (!state.client) return;
+  if (state.autoConnect?.opened && bundleId !== state.autoConnect.bundleId) return;
   const existingWid = findOpenWindowForBundle(bundleId);
   if (existingWid) {
     // If already detached in an independent popup window, bring that popup directly to the front!
@@ -1724,6 +1731,10 @@ function openRemoteApp(bundleId, windowId = 0, popOut = false) {
 }
 
 function selectActiveWindow(windowId) {
+  if (state.autoConnect?.opened && windowId) {
+    const allowedBundle = state.autoConnect.bundleId;
+    if (windowId === FULL_DESKTOP_WINDOW_ID || state.windows.get(windowId)?.bundle_id !== allowedBundle) return;
+  }
   if (windowId && isWindowDetached(windowId)) {
     focusDetachedWindow(windowId);
     return;
@@ -1792,7 +1803,9 @@ function closeRemoteWindow(windowId) {
 function renderWindowTabs() {
   el.winTabsList.innerHTML = "";
   // Detached windows (popped out or in PiP) are hidden from the main browser tab bar until closed/docked back
-  const ids = getDockedMainWindows();
+  const ids = getDockedMainWindows().filter((wid) =>
+    !state.autoConnect?.opened || state.windows.get(wid)?.bundle_id === state.autoConnect.bundleId
+  );
   el.winStageActions.hidden = !state.activeWindowId || isWindowDetached(state.activeWindowId);
 
   for (const wid of ids) {
@@ -1875,6 +1888,7 @@ function handleControlEvent(evt) {
         );
         if (app) {
           state.autoConnect.opened = true;
+          state.autoConnect.bundleId = app.bundle_id;
           openRemoteApp(app.bundle_id, 0, false);
         }
       }
